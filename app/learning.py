@@ -35,3 +35,9 @@ def adapt(level, window, correct):
         if score <= 2 and level > 1: return level-1, ''
         return level, ''
     return level, window
+
+# Time budget for each example, in seconds, for both modes.
+TIME_LIMITS = (20, 25, 35, 45, 60)
+
+def time_limit(level):
+    return TIME_LIMITS[level-1]

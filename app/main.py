@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 from .config import Settings
 from .db import Base, User, Skill, Exercise, LoginSession, RateLimit, make_db
-from .learning import OPS, SYMBOLS, LEVELS, DIAGNOSTIC, generate, placement, adapt
+from .learning import OPS, SYMBOLS, LEVELS, DIAGNOSTIC, generate, placement, adapt, time_limit
 from .security import normalize_email, digest, now, new_token, hasher, verify_password, send_verification
 
 STATIC = Path(__file__).parent / 'static'
@@ -31,15 +31,17 @@ class Next(BaseModel):
     op: str = 'mix'
 class Answer(BaseModel):
     id: str = Field(min_length=32,max_length=32)
-    answer: StrictInt = Field(ge=-1000000,le=1000000)
+    answer: StrictInt | None = Field(default=None,ge=-1000000,le=1000000)
 
 
 def create_app(settings=None):
     settings = settings or Settings()
     if settings.production and (len(settings.secret_key)<32 or settings.database_url.startswith('sqlite')):
         raise RuntimeError('Production requires SECRET_KEY (32+ characters) and DATABASE_URL (PostgreSQL).')
-    if settings.verify_email and (len(settings.secret_key)<32 or (settings.production and not settings.public_url.startswith('https://'))):
+    if settings.email_configured and (len(settings.secret_key)<32 or (settings.production and not settings.public_url.startswith('https://'))):
         raise RuntimeError('Email verification needs SECRET_KEY and correct PUBLIC_URL.')
+    if settings.production and not settings.email_configured:
+        raise RuntimeError('Production requires RESEND_API_KEY and EMAIL_FROM for mandatory email verification.')
     engine, Session = make_db(settings.database_url)
     dummy_hash = hasher.hash(secrets.token_urlsafe(24))
     @asynccontextmanager
@@ -84,7 +86,7 @@ def create_app(settings=None):
         if not user: raise HTTPException(401,'Войдите в аккаунт')
         return user
     def learner(user=Depends(current)):
-        if settings.verify_email and not user.verified: raise HTTPException(403,'Подтвердите электронную почту')
+        if not user.verified: raise HTTPException(403,'Подтвердите электронную почту')
         return user
     def limit(s, request, category, maximum, seconds):
         ip=request.client.host if request.client else 'unknown'
@@ -108,7 +110,8 @@ def create_app(settings=None):
         raw=new_token(); s.add(LoginSession(token=digest(raw),user_id=user.id,expires=now()+DURATION)); s.commit()
         response.set_cookie(COOKIE,raw,max_age=DURATION,httponly=True,secure=settings.production,samesite='lax',path='/')
     def email_attempt(s,user):
-        if not settings.verify_email or user.verified: return True
+        if user.verified: return True
+        if not settings.email_configured: return False
         if now()-user.last_email<60: return False
         user.last_email=now(); s.commit()
         try: send_verification(settings,user); return True
@@ -117,12 +120,13 @@ def create_app(settings=None):
     def profile(s,user):
         skills=s.scalars(select(Skill).where(Skill.user_id==user.id)).all()
         total=sum(x.attempts for x in skills); correct=sum(x.correct for x in skills)
-        return {'name':user.name,'email':user.email,'verified':user.verified,'verification_required':settings.verify_email and not user.verified,
+        return {'name':user.name,'email':user.email,'verified':user.verified,'verification_required':not user.verified,
                 'diagnostic_done':user.diagnostic_done,'diagnostic_count':user.diagnostic_count,'diagnostic_total':len(DIAGNOSTIC),
                 'level':round(sum(x.level for x in skills)/4,1),'attempts':total,'correct':correct if user.diagnostic_done else None,'accuracy':round(correct/total*100) if total and user.diagnostic_done else None,
                 'skills':[{'op':x.op,'name':OPS[x.op],'symbol':SYMBOLS[x.op],'level':x.level,'level_name':LEVELS[x.level-1],'attempts':x.attempts,'correct':x.correct if user.diagnostic_done else None,'window':x.window} for x in sorted(skills,key=lambda x:list(OPS).index(x.op))]}
     def public_question(e,user):
-        return {'id':e.id,'mode':e.mode,'op':e.op,'level':e.level,'expression':f'{e.a} {SYMBOLS[e.op]} {e.b}', 'diagnostic_count':user.diagnostic_count,'diagnostic_total':len(DIAGNOSTIC)}
+        return {'id':e.id,'mode':e.mode,'op':e.op,'level':e.level,'expression':f'{e.a} {SYMBOLS[e.op]} {e.b}', 'diagnostic_count':user.diagnostic_count,'diagnostic_total':len(DIAGNOSTIC),
+                'time_limit':time_limit(e.level),'deadline':e.created+time_limit(e.level),'remaining_seconds':max(0,e.created+time_limit(e.level)-now())}
 
     @app.get('/')
     def home(): return FileResponse(STATIC/'index.html',headers={'Cache-Control':'no-cache'})
@@ -130,6 +134,7 @@ def create_app(settings=None):
     def health(): return {'status':'ok'}
     @app.post('/api/register')
     def register(data:Register, request:Request, response:Response,s=Depends(db)):
+        if not settings.email_configured: raise HTTPException(503,'Сервис отправки писем пока не настроен')
         limit(s,request,'register',8,3600)
         try: email=normalize_email(data.email)
         except ValueError as exc: raise HTTPException(400,str(exc))
@@ -161,12 +166,13 @@ def create_app(settings=None):
     def me(user=Depends(current),s=Depends(db)): return profile(s,user)
     @app.post('/api/resend')
     def resend(user=Depends(current),s=Depends(db)):
-        if not settings.verify_email or user.verified: return {'ok':True}
+        if user.verified: return {'ok':True}
+        if not settings.email_configured: raise HTTPException(503,'Сервис отправки писем пока не настроен')
         if not email_attempt(s,user): raise HTTPException(429,'Письмо не отправлено. Повторите через минуту.')
         return {'ok':True}
     @app.get('/verify')
     def verify(token:str,s=Depends(db)):
-        if not settings.verify_email: return RedirectResponse('/?verify=disabled',303)
+        if not settings.email_configured: return RedirectResponse('/?verify=disabled',303)
         try:
             data=URLSafeTimedSerializer(settings.secret_key,salt='email-v1').loads(token,max_age=86400)
             user=s.get(User,data['id'])
@@ -184,9 +190,11 @@ def create_app(settings=None):
             if not user.diagnostic_done: raise HTTPException(409,'Сначала пройдите диагностику')
             op=data.op; level=None
         pending=s.scalars(select(Exercise).where(Exercise.user_id==user.id,Exercise.correct.is_(None),Exercise.canceled.is_(False))).all()
-        for e in pending:
-            if e.mode==data.mode and (op==e.op or op=='mix'): return public_question(e,user)
-        for e in pending: e.canceled=True
+        # Resume the same unresolved example, even after switching operations.
+        # Its deadline is immutable and derived from the stored creation time.
+        if pending:
+            e=min(pending,key=lambda item:(item.created,item.id))
+            return public_question(e,user)
         if data.mode=='train':
             skills=s.scalars(select(Skill).where(Skill.user_id==user.id)).all()
             skill=min(skills,key=lambda x:(x.attempts,x.level,list(OPS).index(x.op))) if op=='mix' else next(x for x in skills if x.op==op)
@@ -199,7 +207,11 @@ def create_app(settings=None):
         e=s.scalar(select(Exercise).where(Exercise.id==data.id,Exercise.user_id==user.id).with_for_update())
         if not e or e.canceled: raise HTTPException(404,'Задание не найдено')
         if e.correct is not None: raise HTTPException(409,'Ответ уже принят')
-        e.answer=data.answer; e.correct=e.expected==data.answer
+        timed_out=now()>=e.created+time_limit(e.level)
+        if data.answer is None and not timed_out:
+            raise HTTPException(409,'Время ещё не истекло')
+        e.answer=None if timed_out else data.answer
+        e.correct=not timed_out and e.expected==data.answer
         skill=s.scalar(select(Skill).where(Skill.user_id==user.id,Skill.op==e.op)); before=skill.level
         skill.attempts+=1; skill.correct+=int(e.correct)
         if e.mode=='diagnostic':
@@ -212,11 +224,11 @@ def create_app(settings=None):
         else: skill.level,skill.window=adapt(skill.level,skill.window,e.correct)
         s.commit()
         # Do not reveal diagnostic answers until the test ends; avoids coaching during assessment.
-        return {'correct':e.correct if e.mode=='train' else None,'expected':e.expected if e.mode=='train' else None,'level_before':before,'level_after':skill.level,'finished':e.mode=='diagnostic' and user.diagnostic_done,'profile':profile(s,user)}
+        return {'timed_out':timed_out,'correct':e.correct if e.mode=='train' else None,'expected':e.expected if e.mode=='train' else None,'level_before':before,'level_after':skill.level,'finished':e.mode=='diagnostic' and user.diagnostic_done,'profile':profile(s,user)}
     @app.get('/api/history')
     def history(user=Depends(learner),s=Depends(db)):
         rows=s.scalars(select(Exercise).where(Exercise.user_id==user.id,Exercise.correct.is_not(None)).order_by(Exercise.created.desc(),Exercise.id.desc()).limit(30)).all()
-        return [{'expression':f'{e.a} {SYMBOLS[e.op]} {e.b}','answer':e.answer,'expected':e.expected,'correct':e.correct,'mode':e.mode,'level':e.level,'created':e.created} for e in rows if e.mode=='train' or user.diagnostic_done]
+        return [{'expression':f'{e.a} {SYMBOLS[e.op]} {e.b}','answer':e.answer,'timed_out':e.answer is None,'expected':e.expected,'correct':e.correct,'mode':e.mode,'level':e.level,'created':e.created} for e in rows if e.mode=='train' or user.diagnostic_done]
     return app
 
 app=create_app()

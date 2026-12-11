@@ -8,8 +8,8 @@ class Settings:
     production: bool = os.getenv('RENDER', '').lower() == 'true' or os.getenv('APP_ENV') == 'production'
     resend_api_key: str = os.getenv('RESEND_API_KEY', '')
     email_from: str = os.getenv('EMAIL_FROM', '')
-    public_url: str = os.getenv('PUBLIC_URL', 'http://localhost:8000').rstrip('/')
+    public_url: str = (os.getenv('PUBLIC_URL') or os.getenv('RENDER_EXTERNAL_URL') or 'http://localhost:8000').rstrip('/')
 
     @property
-    def verify_email(self):
+    def email_configured(self):
         return bool(self.resend_api_key and self.email_from)
